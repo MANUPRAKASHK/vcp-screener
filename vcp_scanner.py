@@ -147,7 +147,7 @@ def refresh_history():
         store = pd.concat([store, fb])
     store = fix_dates(store)
     store = store.drop_duplicates(["symbol", "date"], keep="last").sort_values(["symbol", "date"])
-    store = store[store.date >= store.date.max() - pd.Timedelta(days=800)]
+    store = store[store.date >= store.date.max() - pd.Timedelta(days=1100)]
     store.to_csv(STORE, index=False, compression="gzip")
     print("History ends", store.date.max().date(), "|", store.symbol.nunique(), "symbols")
     return store
@@ -282,6 +282,94 @@ def scan(daily, mode, regime_ok):
     rows.sort(key=lambda x: (ORDER[x["Signal"]], -x["RS_Rank"]))
     return rows
 
+# ---------------- BASE BREAKOUT LANE (weekly only, own sheet tab) ----------------
+BB = dict(MIN_WEEKS=20, MAX_WEEKS=80, TOUCH_TOL=0.03, MIN_GAP=6, MIN_TOUCHES=2, MIN_DEPTH=0.08,
+          MAX_DEPTH=0.40, SETUP_PCT=0.05, FORMING_PCT=0.10, MAX_ABOVE=0.12, RECENT=3,
+          VOL_X=1.5, STOP_CAP=0.12, TARGET=0.30,
+          CEILING_MODE="high",      # "high" = ceiling from weekly highs (wicks count); "close" = from weekly closes
+          SPIKE_CLOSE_TOL=0.05)     # "high" mode: a week only sets the ceiling if it closed within 5% of the top close
+ORDER_BB = {"Breakout": 0, "Breakout (mkt weak)": 1, "Setup": 2, "Retest": 3, "Weak Breakout": 4, "Forming": 5}
+
+def analyze_base(w):
+    """Long flat/cup base on weekly bars: ceiling touched 2+ times, then Setup / Breakout / Retest."""
+    n = len(w)
+    if n < 60: return None
+    c, h, l, v = (w[k].values.astype(float) for k in ("Close", "High", "Low", "Volume"))
+    cs = w["Close"]; m30 = cs.rolling(30).mean(); m40 = cs.rolling(40).mean()
+    close = c[-1]
+    # Stage filter (relaxed): above 30w and 40w averages, 40w flat or rising
+    if not (close > m30.iloc[-1] and close > m40.iloc[-1] and m40.iloc[-1] >= m40.iloc[-5] * 0.99): return None
+    R = BB["RECENT"]; end = n - R; start = max(0, end - BB["MAX_WEEKS"])
+    cw, hw = c[start:end], h[start:end]
+    if BB["CEILING_MODE"] == "high":                 # ceiling = highest weekly HIGH, ignoring one-off spikes
+        ceil = hw[cw >= cw.max() * (1 - BB["SPIKE_CLOSE_TOL"])].max()
+    else:                                            # ceiling = highest weekly CLOSE
+        ceil = cw.max()
+    if ceil < 0.65 * h[-52:].max(): return None      # base must sit near the yearly high zone
+    touches = []
+    for i in np.where(h[start:end] >= ceil * (1 - BB["TOUCH_TOL"]))[0]:
+        if not touches or i - touches[-1] >= BB["MIN_GAP"]: touches.append(int(i))
+    if len(touches) < BB["MIN_TOUCHES"]: return None
+    t0 = start + touches[0]
+    base_len = n - t0
+    if not (BB["MIN_WEEKS"] <= base_len <= BB["MAX_WEEKS"] + R): return None
+    depth = (ceil - l[t0:].min()) / ceil
+    if not (BB["MIN_DEPTH"] <= depth <= BB["MAX_DEPTH"]): return None
+    above = [i for i in range(n - R, n) if c[i] > ceil]
+    wks, volx = "", ""
+    if close > ceil:
+        if close / ceil - 1 > BB["MAX_ABOVE"]: return None          # too extended
+        i0 = above[0]
+        vavg = v[max(0, i0 - 10):i0].mean()
+        volx = round(v[i0] / vavg, 2) if vavg else ""
+        pos = (c[i0] - l[i0]) / (h[i0] - l[i0]) if h[i0] > l[i0] else 0.5
+        status = "Breakout" if (volx != "" and volx >= BB["VOL_X"] and pos >= 0.5) else "Weak Breakout"
+        wks = n - 1 - i0
+    else:
+        d = 1 - close / ceil
+        if above: status = "Retest" if d <= BB["SETUP_PCT"] else None
+        elif d <= BB["SETUP_PCT"]: status = "Setup"
+        elif d <= BB["FORMING_PCT"]: status = "Forming"
+        else: status = None
+        if status is None: return None
+    return dict(status=status, close=close, ceil=ceil, touches=len(touches), base_len=base_len, depth=depth,
+                tight=(h[-8:].max() - l[-8:].min()) / ceil, wks=wks, volx=volx,
+                dry="Yes" if v[-4:].mean() < v[-14:-4].mean() else "No",
+                stage="Stage 2" if (m30.iloc[-1] > m40.iloc[-1] and m40.iloc[-1] > m40.iloc[-5]) else "Stage 1>2",
+                low8=l[-8:].min(), ret=close / c[-27] - 1)
+
+def scan_base(daily, regime_ok):
+    found, rets = {}, {}
+    for s, d in daily.items():
+        if d.Close.iloc[-1] < CFG["MIN_PRICE"] or (d.Close * d.Volume).tail(50).mean() / 1e7 < CFG["MIN_TURNOVER_CR"]:
+            continue
+        try:
+            w = to_weekly(d)
+            if len(w) > 27: rets[s] = w.Close.iloc[-1] / w.Close.iloc[-27] - 1
+            r = analyze_base(w)
+        except Exception:
+            continue
+        if r: found[s] = r
+    ranks = pd.Series(rets).rank(pct=True) * 100 if rets else pd.Series(dtype=float)
+    rows = []
+    for s, r in found.items():
+        sig = r["status"]
+        if sig == "Breakout" and not regime_ok: sig = "Breakout (mkt weak)"
+        entry = max(r["close"], r["ceil"]) if sig != "Setup" and sig != "Forming" else r["ceil"]
+        stop = max(r["low8"] * 0.99, entry * (1 - BB["STOP_CAP"]))
+        if stop >= entry: stop = entry * (1 - BB["STOP_CAP"])
+        risk = (entry - stop) / entry
+        rows.append(dict(Symbol=s, Signal=sig, Close=round(r["close"], 2), Ceiling=round(r["ceil"], 2),
+                         Dist_to_Ceiling_pct=round((r["close"] / r["ceil"] - 1) * 100, 1),
+                         Touches=r["touches"], Base_Weeks=r["base_len"], Depth_pct=round(r["depth"] * 100, 1),
+                         Tight_8w_pct=round(r["tight"] * 100, 1), Wks_Since_BO=r["wks"], BO_VolX=r["volx"],
+                         Vol_Dry=r["dry"], Stage=r["stage"], RS_Rank=round(ranks.get(s, 0)),
+                         Stop=round(stop, 2), Risk_pct=round(risk * 100, 1),
+                         RR=round(BB["TARGET"] / risk, 1) if risk > 0 else "",
+                         TradingView=f'=HYPERLINK("https://in.tradingview.com/chart/?symbol=NSE:{s}","Open")'))
+    rows.sort(key=lambda x: (ORDER_BB[x["Signal"]], -x["RS_Rank"]))
+    return rows
+
 # ---------------- OUTPUT (Apps Script web link + Telegram) ----------------
 def clean(v):
     if isinstance(v, (np.floating, float)): return None if np.isnan(v) else float(v)
@@ -302,6 +390,9 @@ def dashboard(results, regime_ok, idx, data_date):
     for sig in ORDER:
         vals.append([sig] + [sum(1 for r in results.get(m, []) if r["Signal"] == sig) if m in results else "-"
                              for m in ("daily", "weekly")])
+    if "base" in results:
+        vals += [[""], ["Base Breakout (weekly)", "Count"]]
+        for sig in ORDER_BB: vals.append([sig, sum(1 for r in results["base"] if r["Signal"] == sig)])
     return vals
 
 def push_to_sheet(tabs):
@@ -337,15 +428,57 @@ def telegram_report(results, regime_ok, idx):
                              f"SL {r['Stop']} ({r['Risk_pct']}%) | RS {r['RS_Rank']}")
         wl = sum(1 for r in rows if r["Signal"] == "Watchlist")
         lines.append(f"{mode.upper()} watchlist: {wl} (see Sheet)")
+    base = results.get("base")
+    if base is not None:
+        for sig, icon in (("Breakout", "🚀"), ("Setup", "🎯"), ("Retest", "🔁")):
+            sel = [r for r in base if r["Signal"] == sig]
+            if not sel: continue
+            lines.append(f"\n{icon} <b>BASE BREAKOUT: {sig}</b> ({len(sel)})")
+            for r in sel[:25]:
+                url = f"https://in.tradingview.com/chart/?symbol=NSE:{r['Symbol']}"
+                lines.append(f"<a href=\"{url}\">{r['Symbol']}</a> ₹{r['Close']} | ceiling {r['Ceiling']} "
+                             f"({r['Dist_to_Ceiling_pct']}%) | {r['Base_Weeks']}w base | SL {r['Stop']} ({r['Risk_pct']}%)")
+        lines.append(f"BASE lane forming: {sum(1 for r in base if r['Signal'] == 'Forming')} (see Sheet)")
     tg_send("\n".join(lines))
 
 # ---------------- MAIN ----------------
+def load_config(path="config.json"):
+    """Optional config.json (edit on GitHub) overrides CFG / BB numbers. No coding needed."""
+    if not os.path.exists(path): return
+    try:
+        j = json.load(open(path))
+    except Exception as e:
+        print("config.json unreadable, using defaults:", e); return
+    for name, target in (("CFG", CFG), ("BB", BB)):
+        for key, val in j.get(name, {}).items():
+            if key in target: target[key] = val
+            else: print(f"config.json: unknown setting {name}.{key} ignored")
+    print("Loaded config.json")
+
+def run_asof(asof):
+    """Replay the weekly scans as they would have looked on a past date. Writes dated tabs only."""
+    if not os.path.exists(STORE): raise SystemExit("No saved history yet. Run a normal scan first.")
+    store = fix_dates(pd.read_csv(STORE)); store = store[store.date <= asof]
+    last = store.date.max().date()
+    print("As-of replay. Data used up to", last, "|", store.symbol.nunique(), "symbols")
+    uni = build_universe(store)
+    sub = store[store.symbol.isin(uni)]
+    daily = {s: g.set_index(pd.DatetimeIndex(g["date"]))[["Open", "High", "Low", "Close", "Volume"]].sort_index()
+             for s, g in sub.groupby("symbol")}
+    weekly, base = scan(daily, "weekly", True), scan_base(daily, True)   # market filter off in replay
+    print("Weekly VCP:", len(weekly), "| Base Breakout:", len(base))
+    push_to_sheet({f"Base {last}": table(base), f"WeeklyVCP {last}": table(weekly)})
+
 def main():
+    load_config()
+    if "--asof" in sys.argv:
+        run_asof(pd.Timestamp(sys.argv[sys.argv.index("--asof") + 1])); return
     force_weekly = "--force-weekly" in sys.argv
     ist = dt.datetime.utcnow() + dt.timedelta(hours=5, minutes=30)
     weekend = ist.weekday() >= 5          # Saturday / Sunday: weekly bar is complete
     modes = ["daily"] + (["weekly"] if force_weekly or weekend else [])
     alert_modes = ["weekly"] if weekend else modes   # no repeat daily alerts on weekends
+    if "weekly" in alert_modes: alert_modes = alert_modes + ["base"]
     store = refresh_history()
     uni = build_universe(store)
     print("Universe size:", len(uni))
@@ -354,8 +487,10 @@ def main():
              for s, g in sub.groupby("symbol")}
     regime_ok, idx = market_regime()
     results = {m: scan(daily, m, regime_ok) for m in modes}
+    if "weekly" in modes: results["base"] = scan_base(daily, regime_ok)
     for m, r in results.items(): print(m, len(r), "signals")
-    tabs = {m.capitalize(): table(r) for m, r in results.items()}
+    tabs = {m.capitalize(): table(results[m]) for m in modes}
+    if "base" in results: tabs["Base Breakout"] = table(results["base"])
     tabs["Dashboard"] = dashboard(results, regime_ok, idx, store.date.max().date())
     try: push_to_sheet(tabs)
     except Exception as e: print("Sheet push failed:", e)
