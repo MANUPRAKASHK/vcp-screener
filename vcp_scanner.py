@@ -203,20 +203,24 @@ def analyze(df, p):
              base_len=base_len)
     if p["base_min"] <= base_len <= p["base_max"] and len(wh) - bi > 3:
         piv = zigzag(wh[bi:], wl[bi:], p["zz"])
-        depths, k = [], 0
+        depths, pairs, k = [], [], 0
         for k in range(len(piv) - 1):
             if piv[k][0] == "H" and piv[k + 1][0] == "L":
                 depths.append((piv[k][2] - piv[k + 1][2]) / piv[k][2])
+                pairs.append((piv[k][2], piv[k + 1][2]))
         if depths:
             k, cnt = len(depths) - 1, 1
             while k > 0 and depths[k - 1] > depths[k]: cnt += 1; k -= 1
             run = depths[len(depths) - cnt:]
             highs = [x for x in piv if x[0] == "H"]; lows = [x for x in piv if x[0] == "L"]
+            rp = pairs[len(pairs) - cnt:]
+            rising_lows = all(rp[i + 1][1] >= rp[i][1] * 0.99 for i in range(len(rp) - 1))  # higher lows
+            near_top = highs[-1][2] >= 0.90 * wh[bi]   # pivot close to the base high, not a lower-high staircase
             r.update(contractions=cnt, depths=">".join(f"{d*100:.0f}" for d in run), last_depth=depths[-1],
                      pivot=highs[-1][2], last_low=lows[-1][2] if lows else np.nan,
                      pat=bool(CFG["MIN_CONTRACTIONS"] <= cnt <= CFG["MAX_CONTRACTIONS"]
                               and depths[-1] <= CFG["MAX_LAST_DEPTH"]
-                              and max(depths) <= CFG["MAX_BASE_DEPTH"]))
+                              and max(depths) <= CFG["MAX_BASE_DEPTH"] and rising_lows and near_top))
     vs = v[-(p["vs"] + 1):-1].mean(); vl = v[-(p["vl"] + 1):-1].mean()
     r.update(dry=bool(vs < vl), vol_ratio=vs / vl if vl else np.nan, vol_x=v[-1] / vl if vl else np.nan,
              day_pos=(close - l[-1]) / (h[-1] - l[-1]) if h[-1] > l[-1] else 0.5)
@@ -333,7 +337,9 @@ def telegram_report(results, regime_ok, idx):
 def main():
     force_weekly = "--force-weekly" in sys.argv
     ist = dt.datetime.utcnow() + dt.timedelta(hours=5, minutes=30)
-    modes = ["daily"] + (["weekly"] if force_weekly or ist.weekday() == 4 else [])
+    weekend = ist.weekday() >= 5          # Saturday / Sunday: weekly bar is complete
+    modes = ["daily"] + (["weekly"] if force_weekly or weekend else [])
+    alert_modes = ["weekly"] if weekend else modes   # no repeat daily alerts on weekends
     store = refresh_history()
     uni = build_universe(store)
     print("Universe size:", len(uni))
@@ -346,7 +352,7 @@ def main():
     tabs["Dashboard"] = dashboard(results, regime_ok, idx, store.date.max().date())
     try: push_to_sheet(tabs)
     except Exception as e: print("Sheet push failed:", e)
-    telegram_report(results, regime_ok, idx)
+    telegram_report({m: results[m] for m in alert_modes}, regime_ok, idx)
 
 if __name__ == "__main__":
     main()
