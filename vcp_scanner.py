@@ -108,7 +108,7 @@ def build_universe(store):
 def refresh_history():
     today = (dt.datetime.utcnow() + dt.timedelta(hours=5, minutes=30)).date()
     if os.path.exists(STORE):
-        store = pd.read_csv(STORE, parse_dates=["date"])
+        store = fix_dates(pd.read_csv(STORE))
     else:
         print("No saved history: seeding 2 years from Yahoo (one-time, ~15 min)")
         store = to_long(download(bootstrap_symbols(today), "2y"))
@@ -145,11 +145,17 @@ def refresh_history():
         fb = to_long(download(syms, "5d"))
         fb = fb[(fb.date > store.date.max()) & (fb.date.dt.weekday < 5)]
         store = pd.concat([store, fb])
+    store = fix_dates(store)
     store = store.drop_duplicates(["symbol", "date"], keep="last").sort_values(["symbol", "date"])
     store = store[store.date >= store.date.max() - pd.Timedelta(days=800)]
     store.to_csv(STORE, index=False, compression="gzip")
     print("History ends", store.date.max().date(), "|", store.symbol.nunique(), "symbols")
     return store
+
+def fix_dates(df):
+    """Force a clean date column (handles mixed formats / time zones in the saved file)."""
+    df["date"] = pd.to_datetime(df["date"].astype(str).str[:10])
+    return df
 
 def to_weekly(d):
     return d.resample("W-FRI").agg({"Open": "first", "High": "max", "Low": "min",
@@ -344,7 +350,8 @@ def main():
     uni = build_universe(store)
     print("Universe size:", len(uni))
     sub = store[store.symbol.isin(uni)]
-    daily = {s: g.set_index("date")[["Open", "High", "Low", "Close", "Volume"]] for s, g in sub.groupby("symbol")}
+    daily = {s: g.set_index(pd.DatetimeIndex(g["date"]))[["Open", "High", "Low", "Close", "Volume"]].sort_index()
+             for s, g in sub.groupby("symbol")}
     regime_ok, idx = market_regime()
     results = {m: scan(daily, m, regime_ok) for m in modes}
     for m, r in results.items(): print(m, len(r), "signals")
