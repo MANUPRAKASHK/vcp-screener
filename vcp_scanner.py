@@ -1,0 +1,352 @@
+"""VCP screener for NSE (Core lane, v1). Daily + weekly scans -> Google Sheet + Telegram."""
+import os, sys, json, time, io, datetime as dt
+import numpy as np, pandas as pd, requests, yfinance as yf
+
+# ---------------- CONFIG ----------------
+CFG = dict(
+    UNIVERSE_SIZE=1200, MIN_PRICE=20, MIN_TURNOVER_CR=1.0,
+    RS_MIN_RANK=70,            # top 30% by 6-month return
+    MAX_LAST_DEPTH=0.10, MAX_BASE_DEPTH=0.35, MIN_CONTRACTIONS=2, MAX_CONTRACTIONS=5,
+    NEAR_PIVOT_PCT=0.05, MAX_ABOVE_PIVOT=0.05, BREAKOUT_VOL_X=1.5,
+    STOP_CAP=0.08, TARGET=0.20, MAX_RUN=0.25,
+)
+TF = {
+    "daily":  dict(ma=(50, 150, 200), yr=252, slope=21, vs=10, vl=50, rs=126, base_win=120,
+                   base_min=15, base_max=150, zz=0.03, ext=0.25, run_n=15),
+    "weekly": dict(ma=(10, 30, 40), yr=52, slope=4, vs=4, vl=10, rs=26, base_win=40,
+                   base_min=7, base_max=40, zz=0.05, ext=0.40, run_n=3),
+}
+ORDER = {"Breakout": 0, "Near Pivot": 1, "Weak Breakout": 2, "Breakout (mkt weak)": 3, "Watchlist": 4}
+HDR = {"User-Agent": "Mozilla/5.0"}
+
+# ---------------- DATA (NSE -> BSE -> Yahoo backup) ----------------
+STORE = "history.csv.gz"
+COLS = ["symbol", "date", "Open", "High", "Low", "Close", "Volume"]
+SESSION = requests.Session(); SESSION.headers.update(HDR)
+
+def _num(s):
+    return pd.to_numeric(s.astype(str).str.strip().replace("-", np.nan), errors="coerce")
+
+def _get(url):
+    try:
+        r = SESSION.get(url, timeout=30)
+        return r.text if r.status_code == 200 and len(r.text) > 1000 else None
+    except Exception:
+        return None
+
+def nse_bhav(d):
+    t = _get(f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{d:%d%m%Y}.csv")
+    if not t: return None
+    df = pd.read_csv(io.StringIO(t)); df.columns = [c.strip() for c in df.columns]
+    df = df[df["SERIES"].str.strip() == "EQ"]
+    out = pd.DataFrame({"symbol": df["SYMBOL"].str.strip(), "date": pd.Timestamp(d),
+        "Open": _num(df["OPEN_PRICE"]), "High": _num(df["HIGH_PRICE"]), "Low": _num(df["LOW_PRICE"]),
+        "Close": _num(df["CLOSE_PRICE"]), "Volume": _num(df["TTL_TRD_QNTY"]), "prev": _num(df["PREV_CLOSE"])})
+    return out.dropna(subset=["Close", "Volume"])
+
+def bse_bhav(d):  # best-effort secondary source (format can change)
+    t = _get(f"https://www.bseindia.com/download/BhavCopy/Equity/BhavCopy_BSE_CM_0_0_0_{d:%Y%m%d}_F_0000.CSV")
+    if not t: return None
+    try:
+        df = pd.read_csv(io.StringIO(t)); df.columns = [c.strip() for c in df.columns]
+        out = pd.DataFrame({"symbol": df["TckrSymb"].astype(str).str.strip(), "date": pd.Timestamp(d),
+            "Open": _num(df["OpnPric"]), "High": _num(df["HghPric"]), "Low": _num(df["LwPric"]),
+            "Close": _num(df["ClsPric"]), "Volume": _num(df["TtlTradgVol"]), "prev": _num(df["PrvsClsgPric"])})
+        return out.dropna(subset=["Close", "Volume"])
+    except Exception:
+        return None
+
+def download(symbols, period="2y", batch=100):
+    """Yahoo (backup + history seeding). Split-adjusted, not dividend-adjusted, to match NSE prices."""
+    out = {}
+    for i in range(0, len(symbols), batch):
+        chunk = [s + ".NS" for s in symbols[i:i + batch]]
+        try:
+            df = yf.download(chunk, period=period, interval="1d", group_by="ticker",
+                             auto_adjust=False, threads=True, progress=False)
+        except Exception as e:
+            print("yahoo batch failed", i, e); continue
+        for t in chunk:
+            try:
+                d = df[t].dropna(subset=["Close"])
+                if len(d): out[t[:-3]] = d[["Open", "High", "Low", "Close", "Volume"]]
+            except Exception:
+                pass
+        print(f"yahoo {min(i + batch, len(symbols))}/{len(symbols)}"); time.sleep(1)
+    return out
+
+def to_long(data):
+    parts = []
+    for s, d in data.items():
+        x = d.copy(); x["symbol"] = s
+        x["date"] = pd.to_datetime(x.index).tz_localize(None).normalize()
+        parts.append(x.reset_index(drop=True))
+    return pd.concat(parts)[COLS] if parts else pd.DataFrame(columns=COLS)
+
+def bootstrap_symbols(today):
+    for k in range(0, 10):
+        d = today - dt.timedelta(days=k)
+        if d.weekday() < 5:
+            df = nse_bhav(d)
+            if df is not None: return df.symbol.tolist()
+    t = _get("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv")
+    if t:
+        df = pd.read_csv(io.StringIO(t)); df.columns = [c.strip() for c in df.columns]
+        return df[df["SERIES"].str.strip() == "EQ"]["SYMBOL"].str.strip().tolist()
+    raise SystemExit("Could not reach NSE to get the stock list. Re-run later.")
+
+def build_universe(store):
+    mx = store.date.max()
+    r = store[store.date >= mx - pd.Timedelta(days=185)].copy()
+    r["tv"] = r.Close * r.Volume
+    g = r.sort_values("date").groupby("symbol").agg(tv=("tv", "mean"), n=("Close", "size"),
+                                                    px=("Close", "last"), last=("date", "max"))
+    g = g[(g.n >= 100) & (g.px >= CFG["MIN_PRICE"]) & (g.tv / 1e7 >= CFG["MIN_TURNOVER_CR"])
+          & (g["last"] >= mx - pd.Timedelta(days=5))].sort_values("tv", ascending=False)
+    return g.index[:CFG["UNIVERSE_SIZE"]].tolist()
+
+def refresh_history():
+    today = (dt.datetime.utcnow() + dt.timedelta(hours=5, minutes=30)).date()
+    if os.path.exists(STORE):
+        store = pd.read_csv(STORE, parse_dates=["date"])
+    else:
+        print("No saved history: seeding 2 years from Yahoo (one-time, ~15 min)")
+        store = to_long(download(bootstrap_symbols(today), "2y"))
+    last = store.date.max().date()
+    lastclose = store.sort_values("date").groupby("symbol")["Close"].last()
+    known, new, failed, refresh = set(lastclose.index), [], [], set()
+    d = last + dt.timedelta(days=1)
+    while d <= today:
+        if d.weekday() < 5:
+            day, src = nse_bhav(d), "NSE"
+            if day is None:
+                day, src = bse_bhav(d), "BSE"
+                if day is not None: day = day[day.symbol.isin(known)]
+            if day is None or day.empty:
+                failed.append(d)
+            else:
+                print(d, src, len(day), "stocks")
+                chg = (day.prev / day.symbol.map(lastclose) - 1).abs()
+                refresh |= set(day.symbol[chg > 0.02])      # split / bonus detected
+                lastclose = pd.concat([lastclose, day.set_index("symbol")["Close"]])
+                lastclose = lastclose[~lastclose.index.duplicated(keep="last")]
+                new.append(day[COLS])
+        d += dt.timedelta(days=1)
+    newdf = pd.concat(new) if new else pd.DataFrame(columns=COLS)
+    store = pd.concat([store, newdf])
+    if refresh:
+        print("Corporate action check, refreshing from Yahoo:", len(refresh), "symbols")
+        fresh = to_long(download(sorted(refresh), "2y"))
+        keep = newdf[newdf.symbol.isin(refresh)]
+        store = pd.concat([store[~store.symbol.isin(refresh)], fresh, keep])
+    if failed:  # NSE and BSE both unavailable: Yahoo backup for last few days
+        print("NSE/BSE missing for", failed, "- using Yahoo backup")
+        syms = build_universe(store)
+        fb = to_long(download(syms, "5d"))
+        fb = fb[(fb.date > store.date.max()) & (fb.date.dt.weekday < 5)]
+        store = pd.concat([store, fb])
+    store = store.drop_duplicates(["symbol", "date"], keep="last").sort_values(["symbol", "date"])
+    store = store[store.date >= store.date.max() - pd.Timedelta(days=800)]
+    store.to_csv(STORE, index=False, compression="gzip")
+    print("History ends", store.date.max().date(), "|", store.symbol.nunique(), "symbols")
+    return store
+
+def to_weekly(d):
+    return d.resample("W-FRI").agg({"Open": "first", "High": "max", "Low": "min",
+                                    "Close": "last", "Volume": "sum"}).dropna()
+
+def market_regime():
+    for t in ("^CRSLDX", "^NSEI"):
+        try:
+            d = yf.download(t, period="1y", progress=False, auto_adjust=True)
+            c = d["Close"].squeeze().dropna()
+            if len(c) > 60:
+                sma = c.rolling(50).mean()
+                return bool(c.iloc[-1] > sma.iloc[-1] and sma.iloc[-1] > sma.iloc[-11]), t
+        except Exception:
+            continue
+    return True, "n/a"
+
+# ---------------- PATTERN LOGIC ----------------
+def zigzag(hh, ll, thr):
+    piv = [("H", 0, hh[0])]
+    d, lo_p, lo_i, hi_p, hi_i = "down", ll[0], 0, hh[0], 0
+    for i in range(1, len(hh)):
+        if d == "down":
+            if ll[i] < lo_p: lo_p, lo_i = ll[i], i
+            elif (hh[i] - lo_p) / lo_p >= thr:
+                piv.append(("L", lo_i, lo_p)); d, hi_p, hi_i = "up", hh[i], i
+        else:
+            if hh[i] > hi_p: hi_p, hi_i = hh[i], i
+            elif (hi_p - ll[i]) / hi_p >= thr:
+                piv.append(("H", hi_i, hi_p)); d, lo_p, lo_i = "down", ll[i], i
+    piv.append(("L", lo_i, lo_p) if d == "down" else ("H", hi_i, hi_p))
+    return piv
+
+def analyze(df, p):
+    n = len(df)
+    if n < p["ma"][2] + p["slope"] + 2: return None
+    c, h, l, v = (df[k].values.astype(float) for k in ("Close", "High", "Low", "Volume"))
+    cs = df["Close"]
+    m1, m2, m3 = (cs.rolling(w).mean() for w in p["ma"])
+    close = c[-1]
+    hi52, lo52 = h[-p["yr"]:].max(), l[-p["yr"]:].min()
+    trend = (close > m2.iloc[-1] and close > m3.iloc[-1] and m2.iloc[-1] > m3.iloc[-1]
+             and m3.iloc[-1] > m3.iloc[-1 - p["slope"]] and m1.iloc[-1] > m2.iloc[-1]
+             and close > m1.iloc[-1] and close >= 1.3 * lo52 and close >= 0.75 * hi52)
+    r = dict(close=close, trend=bool(trend), ret=close / c[-1 - p["rs"]] - 1 if n > p["rs"] else np.nan,
+             above_ma1=close / m1.iloc[-1] - 1, run=close / c[-1 - p["run_n"]] - 1)
+    # pattern on bars BEFORE the latest one
+    wh, wl = h[:-1][-p["base_win"]:], l[:-1][-p["base_win"]:]
+    bi = int(np.argmax(wh)); base_len = len(wh) - bi
+    r.update(pat=False, contractions=0, depths="", last_depth=np.nan, pivot=np.nan, last_low=np.nan,
+             base_len=base_len)
+    if p["base_min"] <= base_len <= p["base_max"] and len(wh) - bi > 3:
+        piv = zigzag(wh[bi:], wl[bi:], p["zz"])
+        depths, k = [], 0
+        for k in range(len(piv) - 1):
+            if piv[k][0] == "H" and piv[k + 1][0] == "L":
+                depths.append((piv[k][2] - piv[k + 1][2]) / piv[k][2])
+        if depths:
+            k, cnt = len(depths) - 1, 1
+            while k > 0 and depths[k - 1] > depths[k]: cnt += 1; k -= 1
+            run = depths[len(depths) - cnt:]
+            highs = [x for x in piv if x[0] == "H"]; lows = [x for x in piv if x[0] == "L"]
+            r.update(contractions=cnt, depths=">".join(f"{d*100:.0f}" for d in run), last_depth=depths[-1],
+                     pivot=highs[-1][2], last_low=lows[-1][2] if lows else np.nan,
+                     pat=bool(CFG["MIN_CONTRACTIONS"] <= cnt <= CFG["MAX_CONTRACTIONS"]
+                              and depths[-1] <= CFG["MAX_LAST_DEPTH"]
+                              and max(depths) <= CFG["MAX_BASE_DEPTH"]))
+    vs = v[-(p["vs"] + 1):-1].mean(); vl = v[-(p["vl"] + 1):-1].mean()
+    r.update(dry=bool(vs < vl), vol_ratio=vs / vl if vl else np.nan, vol_x=v[-1] / vl if vl else np.nan,
+             day_pos=(close - l[-1]) / (h[-1] - l[-1]) if h[-1] > l[-1] else 0.5)
+    return r
+
+def classify(r, regime_ok):
+    if not r["trend"] or r["rs_rank"] < CFG["RS_MIN_RANK"] or not r["pat"]: return None
+    if r["above_ma1"] > TFX["ext"] or r["run"] > CFG["MAX_RUN"]: return None
+    dist = r["close"] / r["pivot"] - 1
+    if dist > CFG["MAX_ABOVE_PIVOT"]: return None
+    if dist > 0:
+        if r["vol_x"] >= CFG["BREAKOUT_VOL_X"] and r["day_pos"] >= 0.5:
+            return "Breakout" if regime_ok else "Breakout (mkt weak)"
+        return "Weak Breakout"
+    if dist >= -CFG["NEAR_PIVOT_PCT"] and r["dry"]: return "Near Pivot"
+    return "Watchlist"
+
+TFX = None
+def scan(daily, mode, regime_ok):
+    global TFX
+    p = TFX = TF[mode]
+    res = {}
+    for s, d in daily.items():
+        d = d if mode == "daily" else to_weekly(d)
+        tv = (daily[s].Close * daily[s].Volume).tail(50).mean() / 1e7
+        if daily[s].Close.iloc[-1] < CFG["MIN_PRICE"] or tv < CFG["MIN_TURNOVER_CR"]: continue
+        try:
+            r = analyze(d, p)
+        except Exception as e:
+            continue
+        if r and not np.isnan(r["ret"]): res[s] = r
+    if not res: return []
+    rets = pd.Series({s: r["ret"] for s, r in res.items()})
+    ranks = rets.rank(pct=True) * 100
+    rows = []
+    for s, r in res.items():
+        r["rs_rank"] = ranks[s]
+        sig = classify(r, regime_ok)
+        if not sig: continue
+        entry = max(r["pivot"], r["close"]) if sig != "Watchlist" else r["pivot"]
+        stop = r["last_low"] * 0.99 if not np.isnan(r["last_low"]) else entry * (1 - CFG["STOP_CAP"])
+        stop = max(stop, entry * (1 - CFG["STOP_CAP"]))
+        risk = (entry - stop) / entry
+        rows.append(dict(Symbol=s, Signal=sig, Close=round(r["close"], 2), Pivot=round(r["pivot"], 2),
+                         Dist_to_Pivot_pct=round((r["close"] / r["pivot"] - 1) * 100, 1),
+                         Contractions=r["contractions"], Depths_pct=r["depths"],
+                         Last_Depth_pct=round(r["last_depth"] * 100, 1),
+                         Vol_10v50=round(r["vol_ratio"], 2), Breakout_VolX=round(r["vol_x"], 2),
+                         RS_Rank=round(r["rs_rank"]), Above_MA_pct=round(r["above_ma1"] * 100, 1),
+                         Base_Bars=r["base_len"], Stop=round(stop, 2), Risk_pct=round(risk * 100, 1),
+                         RR=round(CFG["TARGET"] / risk, 1) if risk > 0 else "",
+                         TradingView=f'=HYPERLINK("https://in.tradingview.com/chart/?symbol=NSE:{s}","Open")'))
+    rows.sort(key=lambda x: (ORDER[x["Signal"]], -x["RS_Rank"]))
+    return rows
+
+# ---------------- OUTPUT (Apps Script web link + Telegram) ----------------
+def clean(v):
+    if isinstance(v, (np.floating, float)): return None if np.isnan(v) else float(v)
+    if isinstance(v, np.integer): return int(v)
+    return v
+
+def table(rows):
+    if not rows: return [["No signals today"]]
+    cols = list(rows[0].keys())
+    return [cols] + [[clean(r[c]) for c in cols] for r in rows]
+
+def dashboard(results, regime_ok, idx, data_date):
+    now = dt.datetime.utcnow() + dt.timedelta(hours=5, minutes=30)
+    vals = [["VCP Dashboard", ""], ["Last run (IST)", now.strftime("%Y-%m-%d %H:%M")],
+            ["Data up to", str(data_date)],
+            ["Market regime", ("BULLISH" if regime_ok else "WEAK") + f" ({idx})"], [""],
+            ["Signal", "Daily", "Weekly"]]
+    for sig in ORDER:
+        vals.append([sig] + [sum(1 for r in results.get(m, []) if r["Signal"] == sig) if m in results else "-"
+                             for m in ("daily", "weekly")])
+    return vals
+
+def push_to_sheet(tabs):
+    url, secret = os.getenv("SHEET_URL"), os.getenv("SHEET_SECRET")
+    if not url: print("SHEET_URL not set, skipping Sheet"); return
+    r = requests.post(url, data=json.dumps({"secret": secret, "tabs": tabs}),
+                      headers={"Content-Type": "text/plain"}, timeout=120)
+    print("Sheet response:", r.text[:200])
+
+def tg_send(text):
+    tok, chat = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT_ID")
+    if not tok or not chat: print(text); return
+    chunk = ""
+    for line in text.split("\n") + [None]:
+        if line is None or len(chunk) + len(line) > 3800:
+            requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                          json=dict(chat_id=chat, text=chunk, parse_mode="HTML", disable_web_page_preview=True))
+            chunk = ""
+        if line is not None: chunk += line + "\n"
+
+def telegram_report(results, regime_ok, idx):
+    lines = [f"<b>VCP Scan</b> | Market: {'🟢 Bullish' if regime_ok else '🔴 Weak'} ({idx})"]
+    for mode in ("daily", "weekly"):
+        rows = results.get(mode)
+        if rows is None: continue
+        for sig, icon in (("Breakout", "🚀"), ("Near Pivot", "🎯")):
+            sel = [r for r in rows if r["Signal"] == sig]
+            if not sel: continue
+            lines.append(f"\n{icon} <b>{mode.upper()} {sig}</b> ({len(sel)})")
+            for r in sel[:25]:
+                url = f"https://in.tradingview.com/chart/?symbol=NSE:{r['Symbol']}"
+                lines.append(f"<a href=\"{url}\">{r['Symbol']}</a> ₹{r['Close']} | pivot {r['Pivot']} | "
+                             f"SL {r['Stop']} ({r['Risk_pct']}%) | RS {r['RS_Rank']}")
+        wl = sum(1 for r in rows if r["Signal"] == "Watchlist")
+        lines.append(f"{mode.upper()} watchlist: {wl} (see Sheet)")
+    tg_send("\n".join(lines))
+
+# ---------------- MAIN ----------------
+def main():
+    force_weekly = "--force-weekly" in sys.argv
+    ist = dt.datetime.utcnow() + dt.timedelta(hours=5, minutes=30)
+    modes = ["daily"] + (["weekly"] if force_weekly or ist.weekday() == 4 else [])
+    store = refresh_history()
+    uni = build_universe(store)
+    print("Universe size:", len(uni))
+    sub = store[store.symbol.isin(uni)]
+    daily = {s: g.set_index("date")[["Open", "High", "Low", "Close", "Volume"]] for s, g in sub.groupby("symbol")}
+    regime_ok, idx = market_regime()
+    results = {m: scan(daily, m, regime_ok) for m in modes}
+    for m, r in results.items(): print(m, len(r), "signals")
+    tabs = {m.capitalize(): table(r) for m, r in results.items()}
+    tabs["Dashboard"] = dashboard(results, regime_ok, idx, store.date.max().date())
+    try: push_to_sheet(tabs)
+    except Exception as e: print("Sheet push failed:", e)
+    telegram_report(results, regime_ok, idx)
+
+if __name__ == "__main__":
+    main()
