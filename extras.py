@@ -4,6 +4,16 @@ import os, io, json, requests, pandas as pd, yfinance as yf
 H = {"User-Agent": "Mozilla/5.0"}
 IDX = "https://nsearchives.nseindia.com/content/indices/ind_{}list.csv"
 
+def nse_csv(url):
+    """Use a copy saved in the repository if present (NSE blocks cloud servers)."""
+    name = url.rsplit("/", 1)[-1]
+    if os.path.exists(name): df = pd.read_csv(name)
+    else:
+        t = requests.get(url, headers=H, timeout=30); t.raise_for_status()
+        df = pd.read_csv(io.StringIO(t.text))
+    df.columns = [c.strip() for c in df.columns]
+    return df
+
 def sheet(action, **data):
     url = os.getenv("SHEET_URL")
     if not url: return {}
@@ -18,8 +28,7 @@ def apply_settings(inp, cfg):
 
 def index_list(name):
     try:
-        t = requests.get(IDX.format(name), headers=H, timeout=30); t.raise_for_status()
-        return pd.read_csv(io.StringIO(t.text)).set_index("Symbol")["Industry"].to_dict()
+        return nse_csv(IDX.format(name)).set_index("Symbol")["Industry"].to_dict()
     except Exception as e:
         print("Index list unavailable:", name, e); return {}
 
@@ -27,9 +36,7 @@ def stocks_only(symbols):
     """Drop ETFs and liquid funds. NSE's equity list does not include them."""
     out = [s for s in symbols if not (s.endswith(("BEES", "ETF")) or s.startswith("LIQUID"))]
     try:
-        t = requests.get("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv", headers=H, timeout=30)
-        t.raise_for_status()
-        listed = set(pd.read_csv(io.StringIO(t.text))["SYMBOL"].str.strip())
+        listed = set(nse_csv("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv")["SYMBOL"].str.strip())
         out = [s for s in out if s in listed]
     except Exception as e:
         print("Equity list unavailable, filtering ETFs by name only:", e)
@@ -126,6 +133,9 @@ def my_alerts(rows, store, passing, send):
             continue
         d = g.set_index(pd.DatetimeIndex(g.date)).sort_index()
         marks = [mark(b, entry, sl) for b in bars(d)]
+        # an old week or month below SL no longer matters if price is now above it
+        now = d.Close.iloc[-1]
+        marks = [marks[0]] + ["⬜" if x in ("❌", "🟠") and now > sl else x for x in marks[1:]]
         avg = d.Volume.iloc[-21:-1].mean()
         volx = round(float(d.Volume.iloc[-1] / avg), 2) if avg else ""
         close = round(float(d.Close.iloc[-1]), 2)
