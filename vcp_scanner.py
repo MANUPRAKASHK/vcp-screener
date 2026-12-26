@@ -104,7 +104,7 @@ def build_universe(store):
                                                     px=("Close", "last"), last=("date", "max"))
     g = g[(g.n >= 100) & (g.px >= CFG["MIN_PRICE"]) & (g.tv / 1e7 >= CFG["MIN_TURNOVER_CR"])
           & (g["last"] >= mx - pd.Timedelta(days=5))].sort_values("tv", ascending=False)
-    return g.index[:CFG["UNIVERSE_SIZE"]].tolist()
+    return extras.stocks_only(g.index.tolist())[:CFG["UNIVERSE_SIZE"]]
 
 def refresh_history():
     today = (dt.datetime.utcnow() + dt.timedelta(hours=5, minutes=30)).date()
@@ -379,8 +379,8 @@ def clean(v):
 
 def table(rows):
     if not rows: return [["No signals today"]]
-    cols = list(rows[0].keys())
-    return [cols] + [[clean(r[c]) for c in cols] for r in rows]
+    cols = [c for c in rows[0] if c not in ("Symbol", "RR")]
+    return [["Symbol", "Track"] + cols] + [[r["Symbol"], False] + [clean(r[c]) for c in cols] for r in rows]
 
 def dashboard(results, regime_ok, idx, data_date):
     now = dt.datetime.utcnow() + dt.timedelta(hours=5, minutes=30)
@@ -514,3 +514,4 @@ if __name__ == "__main__":
     except BaseException as e:
         tg_send(f"⚠️ VCP scan failed: {type(e).__name__}")
         raise
+
