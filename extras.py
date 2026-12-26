@@ -154,3 +154,56 @@ def my_alerts(rows, store, passing, send):
     if msgs: send("<b>My Alerts</b>\n" + "\n".join(msgs))
     sheet("write", updates=updates, log=log)
 
+def sector_tab(daily, push, send):
+    ind = index_list("niftytotalmarket_")
+    def roc(n, back=0):
+        return pd.Series({s: (d.Close.iloc[-1-back] / d.Close.iloc[-1-back-n] - 1) * 100
+                          for s, d in daily.items() if s in ind and len(d) > n + back}, dtype=float)
+    r4, r13, prev = roc(20), roc(63), roc(20, 5)
+    if r4.empty: return
+    g = lambda x: x.groupby(x.index.map(ind.get)).median()
+    a, b, c = g(r4), g(r13), g(prev)
+    market = r4.median()
+    rows = []
+    for sec in a.sort_values(ascending=False).index:
+        x, y, chg = a[sec], b.get(sec, 0), a[sec] - c.get(sec, a[sec])
+        phase = ("Leading" if x > 0 and y > 0 and chg >= 0 else "Improving" if x > 0 and y <= 0
+                 else "Weakening" if y > 0 else "Lagging")
+        best = r4[r4.index.map(ind.get) == sec].nlargest(3).index
+        rows.append([sec, round(x, 1), round(y, 1), round(chg, 1), round(x - market, 1), phase, ", ".join(best)])
+    push({"Sector Rotation": [["Sector", "ROC_4W", "ROC_13W", "Change_1W", "Vs_Market", "Phase", "Top_3"]] + rows})
+    if pd.Timestamp.utcnow().weekday() >= 5:
+        send("<b>Top sectors (4W ROC)</b>\n" + "\n".join(f"{r[0]}: {r[1]}% ({r[5]})" for r in rows[:5]))
+
+def performance(old, results, store, push):
+    rows = [r[:5] for r in old if r and r[0]]
+    px = {s: g.set_index(pd.DatetimeIndex(g.date)).sort_index() for s, g in store.groupby("symbol")}
+    today = store.date.max()
+    for mode, found in results.items():
+        for r in found:
+            if r["Signal"] != "Breakout": continue
+            if any(x[1] == r["Symbol"] and x[2] == mode and (today - pd.Timestamp(x[0])).days < 30 for x in rows):
+                continue
+            rows.append([str(today.date()), r["Symbol"], mode, r["Close"], r["Stop"]])
+    if not rows: return
+    out, stats = [], {}
+    for date, sym, mode, close, stop in rows:
+        d = px.get(sym)
+        after = d[d.index > pd.Timestamp(date)] if d is not None else []
+        pct = lambda v: round((v / float(close) - 1) * 100, 1)
+        rets = [pct(after.Close.iloc[n-1]) if len(after) >= n else "" for n in (5, 20, 60)]
+        now = pct(after.Close.iloc[-1]) if len(after) else ""
+        hit = "Yes" if len(after) and (after.Low <= float(stop)).any() else "No"
+        out.append([date, sym, mode, close, stop, len(after)] + rets + [now, hit])
+        stats.setdefault(mode, []).append((rets[1], hit))
+    summary = []
+    for mode, v in stats.items():
+        done = [x for x, _ in v if x != ""]
+        summary.append([mode, len(v), len(done),
+                        round(100 * sum(x > 0 for x in done) / len(done)) if done else "",
+                        round(sum(done) / len(done), 1) if done else "",
+                        round(100 * sum(h == "Yes" for _, h in v) / len(v))])
+    push({"Performance": [["Date", "Symbol", "Setup", "Close", "Stop", "Days", "Ret_5d", "Ret_20d",
+                           "Ret_60d", "Now_pct", "Stop_hit"]] + out,
+          "Performance Summary": [["Setup", "Signals", "Completed_20d", "Win_pct_20d",
+                                   "Avg_ret_20d", "Stop_hit_pct"]] + summary})
