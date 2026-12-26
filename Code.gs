@@ -51,14 +51,7 @@ function setup() {
 }
 
 // Simple trigger: runs automatically on every cell selection (desktop browser).
-function onSelectionChange(e) {
-  const r = e.range, name = r.getSheet().getName();
-  if (RESULT_TABS.indexOf(name) < 0 || r.getColumn() !== 1 || r.getRow() < 2) return;
-  const sym = String(r.getValue()).trim();
-  if (!sym) return;
-  e.source.getSheetByName('Chart').getRange('B1').setValue(sym);
-  e.source.toast('Chart loaded: ' + sym + ' (see chart to the right, or the Chart tab)', 'VCP', 3);
-}
+
 
 // Receives scan results from the scanner (Deploy > Web app). No Google Cloud needed.
 function doPost(e) {
