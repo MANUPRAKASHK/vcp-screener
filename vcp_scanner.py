@@ -1,7 +1,7 @@
 """VCP screener for NSE (Core lane, v1). Daily + weekly scans -> Google Sheet + Telegram."""
 import os, sys, json, time, io, datetime as dt
 import numpy as np, pandas as pd, requests, yfinance as yf
-import extras
+import extras, dash
 
 # ---------------- CONFIG ----------------
 CFG = dict(
@@ -508,12 +508,15 @@ def main():
     except Exception as e: tg_send(f"⚠️ My Alerts failed: {e}")
     try: push_to_sheet({"Top 25": extras.top_list(results, daily, CFG)})
     except Exception as e: tg_send(f"⚠️ Top 25 failed: {e}")
-    try: extras.sector_tab(daily, push_to_sheet, tg_send)
+    sectors = []
+    try: sectors = extras.sector_tab(daily, push_to_sheet, tg_send)
     except Exception as e: tg_send(f"⚠️ Sector Rotation failed: {e}")
     try:
         # no history read means do not overwrite the tab
         if "performance" in inp: extras.performance(inp["performance"], results, store, push_to_sheet)
     except Exception as e: tg_send(f"⚠️ Performance failed: {e}")
+    try: dash.run(inp, daily, store, results, sectors, push_to_sheet, tg_send)
+    except Exception as e: tg_send(f"⚠️ Dashboard failed: {e}")
 
 if __name__ == "__main__":
     try: main()

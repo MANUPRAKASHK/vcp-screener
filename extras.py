@@ -174,6 +174,7 @@ def sector_tab(daily, push, send):
     push({"Sector Rotation": [["Sector", "ROC_4W", "ROC_13W", "Change_1W", "Vs_Market", "Phase", "Top_3"]] + rows})
     if pd.Timestamp.utcnow().weekday() >= 5:
         send("<b>Top sectors (4W ROC)</b>\n" + "\n".join(f"{r[0]}: {r[1]}% ({r[5]})" for r in rows[:5]))
+    return rows
 
 def performance(old, results, store, push):
     rows = [r[:5] for r in old if r and r[0]]
